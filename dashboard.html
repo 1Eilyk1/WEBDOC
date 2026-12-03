@@ -1127,6 +1127,12 @@ let cloudSyncReady = false;
 let cloudSaveTimer = null;
 let cloudSaveInProgress = false;
 let cloudSaveQueued = false;
+let cloudRevision = null;
+let localDocsDirty = false;
+let cloudConflict = false;
+let cloudRefreshInProgress = false;
+let cloudConflictNoticeShown = false;
+let cloudPollTimer = null;
 
 function setCloudStatus(message){
     const indicator=document.getElementById("saveIndicator");
@@ -1152,41 +1158,121 @@ async function cloudRequest(path, options={}){
         window.location.replace("index.html");
         throw new Error("Your session expired. Please sign in again.");
     }
-    if(!response.ok) throw new Error(result.error||result.message||("Cloud request failed ("+response.status+")"));
+    if(!response.ok){
+        const error=new Error(result.error||result.message||("Cloud request failed ("+response.status+")"));
+        error.status=response.status;
+        error.payload=result;
+        throw error;
+    }
     return result;
 }
 
+function markCloudConflict(message){
+    cloudConflict=true;
+    cloudSaveQueued=false;
+    clearTimeout(cloudSaveTimer);
+    setCloudStatus("SYNC CONFLICT · Local changes kept · Export backup before refreshing");
+    console.error("Documentation sync conflict:",message);
+    if(!cloudConflictNoticeShown){
+        cloudConflictNoticeShown=true;
+        alert("A newer version of your documentation was saved from another browser or tab.\n\nYour current changes are still kept in this browser and were NOT uploaded. The newer cloud records were NOT overwritten.\n\nPlease use Export Backup to preserve your current changes, then refresh this page to load the latest cloud records.");
+    }
+}
+
 function queueCloudSave(){
-    if(!cloudSyncReady) return;
+    if(!cloudSyncReady || cloudConflict) return;
     clearTimeout(cloudSaveTimer);
     cloudSaveTimer=setTimeout(runCloudSave,900);
 }
 
 async function runCloudSave(){
-    if(!cloudSyncReady) return;
+    if(!cloudSyncReady || cloudConflict) return;
     if(cloudSaveInProgress){cloudSaveQueued=true;return;}
     cloudSaveInProgress=true;
+    const snapshot=JSON.stringify(documentationData);
+    const revisionAtStart=cloudRevision;
     try{
-        await cloudRequest("/api/docs",{
+        const result=await cloudRequest("/api/docs",{
             method:"PUT",
-            body:JSON.stringify({documentationData})
+            body:JSON.stringify({documentationData:JSON.parse(snapshot),expectedRevision:revisionAtStart})
         });
-        setCloudStatus("Saved to cloud · "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}));
+        cloudRevision=result.revision||null;
+        const unchanged=JSON.stringify(documentationData)===snapshot;
+        if(unchanged){
+            localDocsDirty=false;
+            setCloudStatus("Saved to cloud · "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}));
+        }else{
+            localDocsDirty=true;
+            cloudSaveQueued=true;
+        }
     }catch(error){
-        console.error("Cloud save failed:",error);
-        setCloudStatus("Saved locally · Cloud sync failed");
+        if(error.status===409){
+            markCloudConflict(error.message);
+        }else if(error.status===428){
+            markCloudConflict("The server requires a fresh cloud version before saving.");
+        }else{
+            console.error("Cloud save failed:",error);
+            setCloudStatus("Saved locally · Cloud sync failed");
+        }
     }finally{
         cloudSaveInProgress=false;
-        if(cloudSaveQueued){cloudSaveQueued=false;runCloudSave();}
+        if(cloudSaveQueued && !cloudConflict){cloudSaveQueued=false;runCloudSave();}
     }
+}
+
+function renderCloudSyncedDocumentation(){
+    try{localStorage.setItem(STORAGE_KEY,JSON.stringify(documentationData));}catch(e){console.warn("Could not cache cloud documentation:",e);}
+    if(typeof renderCalendar==="function") renderCalendar();
+    if(typeof selectedDate!=="undefined" && selectedDate && typeof renderCallList==="function") renderCallList();
+    if(typeof renderDashboardExtras==="function") renderDashboardExtras();
+}
+
+async function refreshCloudDocumentation(){
+    if(!cloudSyncReady || cloudConflict || cloudRefreshInProgress || !localStorage.getItem("webdoc_token")) return;
+    cloudRefreshInProgress=true;
+    try{
+        const result=await cloudRequest("/api/docs");
+        const remoteRevision=result.revision||null;
+        if(remoteRevision===cloudRevision){
+            // Retry a previous transient network failure without waiting for another user edit.
+            if(localDocsDirty && !cloudSaveInProgress) queueCloudSave();
+            return;
+        }
+
+        if(localDocsDirty || cloudSaveInProgress){
+            markCloudConflict("The cloud documentation changed while this browser had local changes waiting to save.");
+            return;
+        }
+
+        documentationData=result.documentationData&&typeof result.documentationData==="object"&&!Array.isArray(result.documentationData)?result.documentationData:{};
+        cloudRevision=remoteRevision;
+        renderCloudSyncedDocumentation();
+        setCloudStatus("Synced from cloud · "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}));
+    }catch(error){
+        console.warn("Cloud refresh failed:",error);
+        setCloudStatus("Connected · Waiting to sync");
+    }finally{
+        cloudRefreshInProgress=false;
+    }
+}
+
+function startCloudDocumentationSync(){
+    if(cloudPollTimer) clearInterval(cloudPollTimer);
+    cloudPollTimer=setInterval(refreshCloudDocumentation,15000);
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshCloudDocumentation();});
+    window.addEventListener("focus",refreshCloudDocumentation);
+    window.addEventListener("online",refreshCloudDocumentation);
 }
 
 async function initializeCloudDocumentation(){
     cloudSyncReady=false;
+    localDocsDirty=false;
+    cloudConflict=false;
     setCloudStatus("Connecting to cloud…");
     const localData=loadDocumentationData();
     try{
         const result=await cloudRequest("/api/docs");
+        cloudRevision=result.revision||null;
         const cloudData=result.documentationData;
         const cloudHasData=cloudData && typeof cloudData==="object" && !Array.isArray(cloudData) && Object.keys(cloudData).length>0;
         const localHasData=localData && typeof localData==="object" && Object.keys(localData).length>0;
@@ -1199,8 +1285,8 @@ async function initializeCloudDocumentation(){
             const importLocal=await showCloudImportPrompt(true);
             if(importLocal){
                 documentationData=localData;
-                cloudSyncReady=true;
-                await cloudRequest("/api/docs",{method:"PUT",body:JSON.stringify({documentationData})});
+                const uploaded=await cloudRequest("/api/docs",{method:"PUT",body:JSON.stringify({documentationData,expectedRevision:cloudRevision})});
+                cloudRevision=uploaded.revision||null;
                 localStorage.setItem(STORAGE_KEY,JSON.stringify(documentationData));
                 setCloudStatus("Local records uploaded to cloud");
             }else{
@@ -1213,6 +1299,8 @@ async function initializeCloudDocumentation(){
             await showCloudImportPrompt(false);
         }
         cloudSyncReady=true;
+        localDocsDirty=false;
+        startCloudDocumentationSync();
     }catch(error){
         console.error("Cloud initialization failed:",error);
         cloudSyncReady=false;
@@ -1225,6 +1313,7 @@ async function initializeCloudDocumentation(){
 function saveDocumentationData(){
     try{
         localStorage.setItem(STORAGE_KEY,JSON.stringify(documentationData));
+        localDocsDirty=true;
         const indicator=document.getElementById("saveIndicator");if(indicator)indicator.textContent="Saved locally · "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
         if (typeof renderDashboardExtras === "function") renderDashboardExtras();
         queueCloudSave();
